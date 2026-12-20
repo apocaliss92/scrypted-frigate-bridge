@@ -7,6 +7,7 @@ import { applySettingsShow, BaseSettingsKey, getBaseLogger, getBaseSettings } fr
 import { RtspProvider } from "../../scrypted/plugins/rtsp/src/rtsp";
 import FrigateBridgeAudioDetector from "./audioDetector";
 import FrigateBridgeCamera from "./camera";
+import { fetchGo2rtcStreams, Go2rtcStreamsMap } from "./go2rtcIntercom";
 import type { FrigateConfig, FrigateRawConfig } from "./frigateConfigTypes";
 import { normalizeFrigateConfigCameras } from "./frigateConfigTypes";
 import FrigateBridgeMotionDetector from "./motionDetector";
@@ -71,6 +72,7 @@ type StorageKey = BaseSettingsKey |
     'serverUrl' |
     'frigateApiToken' |
     'baseGo2rtcUrl' |
+    'baseGo2rtcApiUrl' |
     'objectLabels' |
     'audioLabels' |
     'cameras' |
@@ -111,6 +113,12 @@ export default class FrigateBridgePlugin extends RtspProvider implements DeviceP
             description: 'Base RTSP URL for go2rtc streams (e.g. rtsp://192.168.1.100:8554). Default is derived from the Frigate server URL host.',
             type: 'string',
             placeholder: 'rtsp://<frigate-host>:8554',
+        },
+        baseGo2rtcApiUrl: {
+            title: 'Base go2rtc HTTP API URL',
+            description: 'Base HTTP URL for the go2rtc API used for two-way audio (e.g. http://192.168.1.100:1984). Default is derived from the Frigate server URL host.',
+            type: 'string',
+            placeholder: 'http://<frigate-host>:1984',
         },
         objectLabels: {
             title: 'Available object labels',
@@ -183,6 +191,8 @@ export default class FrigateBridgePlugin extends RtspProvider implements DeviceP
     lastConfigFetch: number;
     configRawJson: FrigateRawConfig | undefined;
     lastConfigRawJsonFetch: number;
+    go2rtcStreamsCache: Go2rtcStreamsMap | undefined;
+    lastGo2rtcStreamsFetch: number;
     discoveredDevices = new Map<string, {
         device: Device;
         description: string;
@@ -248,6 +258,44 @@ export default class FrigateBridgePlugin extends RtspProvider implements DeviceP
         const token = this.storageSettings.values.frigateApiToken as string | undefined;
         if (!token) return undefined;
         return { Authorization: `Bearer ${token}` };
+    }
+
+    getBaseGo2rtcApiUrl(): string | undefined {
+        const explicit = this.storageSettings?.values?.baseGo2rtcApiUrl;
+        if (explicit) {
+            return String(explicit).trim().replace(/\/+$/, '');
+        }
+
+        const derived = this.storageSettings?.settings?.baseGo2rtcApiUrl?.defaultValue as string | undefined;
+        if (derived) {
+            return derived.trim().replace(/\/+$/, '');
+        }
+
+        try {
+            const host = new URL(this.storageSettings.values.serverUrl).hostname;
+            return `http://${host}:1984`;
+        } catch {
+            return undefined;
+        }
+    }
+
+    async getGo2rtcStreams(force?: boolean): Promise<Go2rtcStreamsMap | undefined> {
+        const now = Date.now();
+        if (!force && this.go2rtcStreamsCache && now < (this.lastGo2rtcStreamsFetch ?? 0) + 30_000) {
+            return this.go2rtcStreamsCache;
+        }
+
+        const apiUrl = this.getBaseGo2rtcApiUrl();
+        if (!apiUrl) {
+            return undefined;
+        }
+
+        const streams = await fetchGo2rtcStreams(apiUrl, this.getLogger());
+        if (streams) {
+            this.go2rtcStreamsCache = streams;
+            this.lastGo2rtcStreamsFetch = Date.now();
+        }
+        return streams;
     }
 
     async getConfiguration(force?: boolean): Promise<FrigateConfig | undefined> {
@@ -317,12 +365,13 @@ export default class FrigateBridgePlugin extends RtspProvider implements DeviceP
                 return;
             }
 
-            // Auto-populate base go2rtc URL if not set.
+            // Auto-populate base go2rtc URLs if not set.
             try {
                 // if (!this.storageSettings.values.baseGo2rtcUrl) {
                 const host = new URL(this.storageSettings.values.serverUrl).hostname;
                 // this.storageSettings.values.baseGo2rtcUrl = `rtsp://${host}:8554`;
                 this.storageSettings.settings.baseGo2rtcUrl.defaultValue = `rtsp://${host}:8554`;
+                this.storageSettings.settings.baseGo2rtcApiUrl.defaultValue = `http://${host}:1984`;
                 // }
             } catch {
             }
@@ -693,13 +742,65 @@ ${cameraName}:
         // logger.log(response);
     }
 
-    getCameraInterfaces() {
-        return [
+    getCameraDisplayName(cameraName: string): string {
+        const withSpaces = cameraName.replace(/_/g, ' ').trim();
+        if (!withSpaces)
+            return cameraName;
+
+        const lower = withSpaces.toLowerCase();
+        return lower.charAt(0).toUpperCase() + lower.slice(1);
+    }
+
+    shouldEnableCameraIntercom(cameraName?: string, nativeId?: string): boolean {
+        if (!cameraName || cameraName === birdseyeStreamName || !nativeId) {
+            return false;
+        }
+
+        const camera = this.camerasMap[nativeId];
+        if (camera) {
+            return camera.isIntercomEnabled();
+        }
+
+        try {
+            const storage = sdk.deviceManager.getDeviceStorage(nativeId);
+            const mode = storage?.getItem('twoWayAudio') || 'Auto';
+            if (mode === 'Enabled') return true;
+            if (mode === 'Disabled') return false;
+            return storage?.getItem('detectedTwoWayAudio') === 'true';
+        } catch {
+            return false;
+        }
+    }
+
+    getCameraInterfaces(cameraName?: string, nativeId?: string) {
+        const interfaces = [
             ScryptedInterface.VideoCameraConfiguration,
             ScryptedInterface.Camera,
             ScryptedInterface.VideoCamera,
             ScryptedInterface.Settings,
         ];
+
+        if (this.shouldEnableCameraIntercom(cameraName, nativeId)) {
+            interfaces.push(ScryptedInterface.Intercom);
+        }
+
+        return interfaces;
+    }
+
+    async updateCameraDevice(nativeId: string, cameraName: string): Promise<void> {
+        if (!sdk.deviceManager.getNativeIds().includes(nativeId)) {
+            return;
+        }
+
+        const existingName = this.camerasMap[nativeId]?.providedName;
+        const device: Device = {
+            nativeId,
+            name: existingName || this.getCameraDisplayName(cameraName),
+            interfaces: this.getCameraInterfaces(cameraName, nativeId),
+            type: ScryptedDeviceType.Camera,
+        };
+
+        await sdk.deviceManager.onDeviceDiscovered(device);
     }
 
     async getCamera(nativeId: string) {
@@ -740,6 +841,7 @@ ${cameraName}:
     }
 
     async releaseDevice(id: string, nativeId: string): Promise<void> {
+        await this.camerasMap[nativeId]?.stopIntercom?.().catch(() => {});
         delete this.camerasMap[nativeId];
     }
 
@@ -767,20 +869,12 @@ ${cameraName}:
 
         for (const cameraName of cameraNames) {
             const nativeId = `${importedCameraNativeIdPrefix}__${cameraName}`;
-
-            const friendly_name = (() => {
-                const withSpaces = cameraName.replace(/_/g, ' ').trim();
-                if (!withSpaces)
-                    return cameraName;
-
-                const lower = withSpaces.toLowerCase();
-                return lower.charAt(0).toUpperCase() + lower.slice(1);
-            })();
+            const friendly_name = this.getCameraDisplayName(cameraName);
 
             const device: Device = {
                 nativeId,
                 name: friendly_name,
-                interfaces: this.getCameraInterfaces(),
+                interfaces: this.getCameraInterfaces(cameraName, nativeId),
                 type: ScryptedDeviceType.Camera,
             };
 

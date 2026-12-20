@@ -1,8 +1,17 @@
-import sdk, { MediaObject, PictureOptions, Setting, SettingValue } from "@scrypted/sdk";
+import sdk, { Intercom, MediaObject, PictureOptions, ScryptedInterface, Setting, SettingValue } from "@scrypted/sdk";
 import { StorageSetting, StorageSettings, StorageSettingsDict } from "@scrypted/sdk/storage-settings";
 import { getBaseLogger, logLevelSetting } from '@apocaliss92/scrypted-apocaliss-base';
 import { UrlMediaStreamOptions } from '../../scrypted/plugins/ffmpeg-camera/src/common';
 import { Destroyable, RtspSmartCamera, createRtspMediaStreamOptions } from '../../scrypted/plugins/rtsp/src/rtsp';
+import {
+    detectBackchannelCodec,
+    Go2rtcIntercomCodec,
+    Go2rtcIntercomCodecSetting,
+    Go2rtcIntercomSession,
+    Go2rtcStreamsMap,
+    streamHasBackchannel,
+    TwoWayAudioMode,
+} from "./go2rtcIntercom";
 import FrigateBridgePlugin from "./main";
 import { audioDetectorNativeId, baseFrigateApi, birdseyeStreamName, convertSettingsToStorageSettings, ffprobeLocalJson, frigateHttpsAgent, mapLimit, maskForLog, motionDetectorNativeId, objectDetectorNativeId, parseFraction, toArray, videoclipsNativeId } from "./utils";
 
@@ -49,10 +58,15 @@ type CameraSettingKey =
     | 'cameraName'
     | 'rerunFfprobe'
     | 'additionalGo2rtcStreams'
+    | 'twoWayAudio'
+    | 'twoWayAudioStream'
+    | 'twoWayAudioCodec'
+    | 'twoWayAudioScryptedHost'
+    | 'detectedTwoWayAudio'
     | 'probedStreams'
     | 'nativeMixinsAdded';
 
-class FrigateBridgeCamera extends RtspSmartCamera {
+class FrigateBridgeCamera extends RtspSmartCamera implements Intercom {
     initStorage: StorageSettingsDict<CameraSettingKey> = {
         logLevel: {
             ...logLevelSetting,
@@ -94,6 +108,47 @@ class FrigateBridgeCamera extends RtspSmartCamera {
                 this.videoStreamOptions = undefined;
             },
         },
+        twoWayAudio: {
+            title: 'Two-Way Audio',
+            description: 'Expose two-way audio (Intercom) via Frigate go2rtc backchannel. Auto enables it when a go2rtc stream advertises backchannel support.',
+            subgroup: 'Two-Way Audio',
+            choices: ['Auto', 'Enabled', 'Disabled'],
+            defaultValue: 'Auto',
+            immediate: true,
+            onPut: async () => {
+                await this.syncIntercomCapability({ forceProbe: true });
+            },
+        },
+        twoWayAudioStream: {
+            title: 'Backchannel go2rtc Stream',
+            description: 'Target go2rtc stream for talkback audio. Leave blank to auto-select a backchannel-capable stream.',
+            subgroup: 'Two-Way Audio',
+            type: 'string',
+            choices: [],
+            combobox: true,
+            defaultValue: '',
+            onPut: async () => {
+                await this.syncIntercomCapability({ forceProbe: true });
+            },
+        },
+        twoWayAudioCodec: {
+            title: 'Backchannel Audio Codec',
+            description: 'Audio codec pushed to go2rtc. Auto inspects the go2rtc stream backchannel.',
+            subgroup: 'Two-Way Audio',
+            choices: ['Auto', 'pcmu', 'pcma', 'aac', 'opus'],
+            defaultValue: 'Auto',
+        },
+        twoWayAudioScryptedHost: {
+            title: 'Scrypted Host IP Override',
+            description: 'Optional IP/hostname reachable from Frigate go2rtc for talkback audio. Leave blank to auto-detect.',
+            subgroup: 'Two-Way Audio',
+            type: 'string',
+            defaultValue: '',
+        },
+        detectedTwoWayAudio: {
+            type: 'boolean',
+            hide: true,
+        },
         probedStreams: {
             json: true,
             hide: true,
@@ -108,6 +163,7 @@ class FrigateBridgeCamera extends RtspSmartCamera {
     videoStreamOptions: Promise<UrlMediaStreamOptions[]>;
     logger: Console;
     isBirdseyeCamera = false;
+    private intercomSession = new Go2rtcIntercomSession();
 
     constructor(
         nativeId: string,
@@ -458,6 +514,7 @@ class FrigateBridgeCamera extends RtspSmartCamera {
 
         logger.log(`Discovered and probed ${ffprobeResult.length} configured streams for camera ${this.cameraName}: ${maskForLog({ configuredStreams, ffprobeResult })}`);
 
+        await this.syncIntercomCapability({ forceProbe: options?.force });
         await this.refreshSettings();
 
         return ffprobeResult;
@@ -517,6 +574,129 @@ class FrigateBridgeCamera extends RtspSmartCamera {
         if (this.storageSettings.settings.rerunFfprobe) {
             this.storageSettings.settings.rerunFfprobe.hide = this.isBirdseyeCamera;
         }
+
+        const go2rtcCameraStreams = this.getStoredProbedStreams()
+            .filter((s) => s.source === 'go2rtc')
+            .map((s) => s.streamName);
+
+        for (const key of ['twoWayAudio', 'twoWayAudioStream', 'twoWayAudioCodec', 'twoWayAudioScryptedHost'] as const) {
+            if (this.storageSettings.settings[key]) {
+                this.storageSettings.settings[key].hide = this.isBirdseyeCamera;
+            }
+        }
+        if (this.storageSettings.settings.twoWayAudioStream) {
+            this.storageSettings.settings.twoWayAudioStream.choices = ['', ...go2rtcCameraStreams];
+        }
+    }
+
+    isIntercomEnabled(): boolean {
+        if (this.isBirdseyeCamera) {
+            return false;
+        }
+        const mode = (this.storageSettings.values.twoWayAudio || 'Auto') as TwoWayAudioMode;
+        if (mode === 'Enabled') return true;
+        if (mode === 'Disabled') return false;
+        return this.storage.getItem('detectedTwoWayAudio') === 'true';
+    }
+
+    private getCandidateGo2rtcStreamNames(): string[] {
+        const configured = String(this.storageSettings.values.twoWayAudioStream || '').trim();
+        const probed = this.getStoredProbedStreams()
+            .filter((s) => s.source === 'go2rtc')
+            .map((s) => s.streamName);
+        if (!configured && !probed.length && this.cameraName) {
+            return [this.cameraName];
+        }
+        return Array.from(new Set([...(configured ? [configured] : []), ...probed]));
+    }
+
+    async syncIntercomCapability(options?: { forceProbe?: boolean }): Promise<void> {
+        if (this.isBirdseyeCamera) {
+            return;
+        }
+
+        const logger = this.getLogger();
+        const streamsMap = await this.provider.getGo2rtcStreams(options?.forceProbe);
+        if (streamsMap) {
+            const candidates = this.getCandidateGo2rtcStreamNames();
+            const detected = candidates.some((name) => streamHasBackchannel(streamsMap[name]));
+            this.storage.setItem('detectedTwoWayAudio', detected ? 'true' : 'false');
+        }
+
+        const shouldEnable = this.isIntercomEnabled();
+        const currentlyHasIntercom = !!this.providedInterfaces?.includes(ScryptedInterface.Intercom);
+
+        if (shouldEnable !== currentlyHasIntercom) {
+            logger.log(`Updating Intercom interface for camera ${this.cameraName}: ${shouldEnable}`);
+            await this.provider.updateCameraDevice(this.nativeId, this.cameraName);
+        }
+    }
+
+    private resolveIntercomStreamName(streamsMap?: Go2rtcStreamsMap): string | undefined {
+        const configured = String(this.storageSettings.values.twoWayAudioStream || '').trim();
+        if (configured) {
+            return configured;
+        }
+
+        const go2rtcStreams = this.getStoredProbedStreams()
+            .filter((s) => s.source === 'go2rtc')
+            .map((s) => s.streamName);
+
+        if (streamsMap) {
+            const backchannelStream = go2rtcStreams.find((name) => streamHasBackchannel(streamsMap[name]));
+            if (backchannelStream) {
+                return backchannelStream;
+            }
+        }
+
+        if (go2rtcStreams.length) {
+            return go2rtcStreams[0];
+        }
+
+        if (streamsMap?.[this.cameraName]) {
+            return this.cameraName;
+        }
+
+        return undefined;
+    }
+
+    private resolveIntercomCodec(streamName: string, streamsMap?: Go2rtcStreamsMap): Go2rtcIntercomCodec {
+        const choice = (this.storageSettings.values.twoWayAudioCodec || 'Auto') as Go2rtcIntercomCodecSetting;
+        if (choice !== 'Auto') {
+            return choice;
+        }
+
+        return detectBackchannelCodec(streamsMap?.[streamName]) ?? 'pcmu';
+    }
+
+    async startIntercom(media: MediaObject): Promise<void> {
+        const logger = this.getLogger();
+        const go2rtcApiUrl = this.provider.getBaseGo2rtcApiUrl();
+        if (!go2rtcApiUrl) {
+            throw new Error('Base go2rtc HTTP API URL could not be determined. Set "Base go2rtc HTTP API URL" in Frigate Bridge settings.');
+        }
+
+        const streamsMap = await this.provider.getGo2rtcStreams();
+        const streamName = this.resolveIntercomStreamName(streamsMap);
+        if (!streamName) {
+            throw new Error(`No go2rtc stream found for camera ${this.cameraName}. Configure "Backchannel go2rtc Stream" in Two-Way Audio settings.`);
+        }
+
+        const codec = this.resolveIntercomCodec(streamName, streamsMap);
+        const scryptedHost = String(this.storageSettings.values.twoWayAudioScryptedHost || '').trim() || undefined;
+
+        await this.intercomSession.start({
+            media,
+            go2rtcApiUrl,
+            streamName,
+            codec,
+            scryptedHost,
+            logger,
+        });
+    }
+
+    async stopIntercom(): Promise<void> {
+        await this.intercomSession.stop();
     }
 
     getLogger() {
@@ -543,6 +723,12 @@ class FrigateBridgeCamera extends RtspSmartCamera {
                     });
                 } catch (e) {
                     logger.debug(`Initial probe failed for camera ${this.cameraName}`, e);
+                }
+            } else {
+                try {
+                    await this.syncIntercomCapability();
+                } catch (e) {
+                    logger.debug(`Initial two-way audio check failed for camera ${this.cameraName}`, e);
                 }
             }
 
